@@ -705,3 +705,19 @@ def test_error_classifier():
     assert classify_error("NoSuchBucketPolicy") == "absence" and classify_error("NotFoundError") == "absence"
     assert classify_error("ThrottlingException") == "transient" and classify_error("AccessDenied") == "authorization"
     assert classify_error("OptInRequired") == "availability" and classify_error("Weird") == "other"
+
+
+def test_a_brace_that_is_not_a_record_is_a_syntax_diagnostic():
+    codes, diags = errors("towl 3 { 1 }")
+    assert codes == ["syntax.brace"] and "{ name: value }" in diags[0].message
+
+
+def test_a_parenthesized_laid_out_for_takes_postfix_after_the_parenthesis():
+    src = """towl 3
+xs = (for r in ["a", "b"]
+    [r]
+  ).flatten()
+n = xs.count()
+n"""
+    out, _ = run(src)
+    assert out["status"] == "ok" and out["value"] == 2
