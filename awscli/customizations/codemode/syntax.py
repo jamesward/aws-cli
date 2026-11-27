@@ -632,6 +632,8 @@ class Parser:
             self.p += 1
             e = self.expr()
             self.expect(")")
+            if isinstance(e, MethodCall) and e.name == "for":
+                e._multiline = False  # a parenthesized for is closed by ')': postfix after it applies to the for (TOWL §3.1)
             return e
         if self.at("["):
             self.p += 1
@@ -667,7 +669,7 @@ class Parser:
             self.err("syntax.brace", "braces enclose a record { name: value }; bindings are not allowed inside them",
                      self.peek().pos, "put bindings on their own lines: at the top level, or indented under a 'for x in xs' line, with the result last")
         if self.peek().kind != "ident" or self.peek(1).text != ":":
-            self.err("syntax.brace", f"braces enclose a record { name: value }; found '{self.peek().text}'",
+            self.err("syntax.brace", f"braces enclose a record {{ name: value }}; found '{self.peek().text}'",
                      self.peek().pos, "to group an expression use parentheses; a for body is laid out by indentation")
         fields = []
         while not self.at("}"):
