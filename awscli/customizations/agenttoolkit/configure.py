@@ -450,6 +450,13 @@ class ConfigureAgentToolkitCommand(BasicCommand):
                     f'{collapse_home(detail)}: already configured\n',
                     self._stream,
                 )
+            elif action is McpConfigureAction.UPGRADED:
+                uni_print(
+                    f'  \u2713 {agent.display_name} \u2014 '
+                    f'{collapse_home(detail)}: switched from uvx to '
+                    f'"aws mcp-proxy"\n',
+                    self._stream,
+                )
             else:
                 uni_print(
                     f'  \u2713 {agent.display_name} \u2014 '

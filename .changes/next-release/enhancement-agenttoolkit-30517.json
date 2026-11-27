@@ -1,0 +1,5 @@
+{
+  "type": "enhancement",
+  "category": "agent-toolkit",
+  "description": "Configure agents to run the AWS MCP server through ``aws mcp-proxy`` instead of ``uvx mcp-proxy-for-aws-cli@latest``, removing the ``uv`` requirement. Entries previously written with ``uvx`` are upgraded in place."
+}

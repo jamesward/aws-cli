@@ -39,6 +39,7 @@ from awscli.customizations.agenttoolkit.hooks import (
 )
 from awscli.customizations.agenttoolkit.utils import AgentToolkitServiceError
 from awscli.customizations.exceptions import ConfigurationError
+from tests.unit.customizations.agenttoolkit.conftest import FAKE_AWS_CLI
 from tests.unit.customizations.agenttoolkit.utils import (
     make_config,
     make_session,
@@ -151,7 +152,8 @@ def test_mcp_configured_on_yes(tmp_path):
     assert mcp_path.exists()
     data = json.loads(mcp_path.read_text())
     assert 'aws-mcp' in data['mcpServers']
-    assert data['mcpServers']['aws-mcp']['command'] == 'uvx'
+    assert data['mcpServers']['aws-mcp']['command'] == FAKE_AWS_CLI
+    assert data['mcpServers']['aws-mcp']['args'][0] == 'mcp-proxy'
 
 
 def test_mcp_skipped_on_no(tmp_path):
@@ -905,3 +907,27 @@ def test_no_auto_update_flag_without_hooks_prints_nothing(
     _, stream = _run(configs, yes=True, no_auto_update=True)
     assert 'hook' not in stream.getvalue()
     assert not _hook_file(tmp_path, 'claude-code').exists()
+
+
+def test_mcp_reports_upgraded_legacy_entry(tmp_path):
+    configs = _make_agent_configs(tmp_path, count=1)
+    mcp_path = tmp_path / '.agent-0' / 'mcp.json'
+    mcp_path.write_text(
+        json.dumps(
+            {
+                'mcpServers': {
+                    'aws-mcp': {
+                        'command': 'uvx',
+                        'args': [
+                            'mcp-proxy-for-aws-cli@latest',
+                            'https://aws-mcp.us-east-1.api.aws/mcp',
+                        ],
+                    }
+                }
+            }
+        )
+    )
+    _, stream = _run(configs, yes_no_return=True)
+    assert 'switched from uvx to "aws mcp-proxy"' in stream.getvalue()
+    data = json.loads(mcp_path.read_text())
+    assert data['mcpServers']['aws-mcp']['command'] == FAKE_AWS_CLI

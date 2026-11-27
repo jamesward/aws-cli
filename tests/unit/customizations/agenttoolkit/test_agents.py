@@ -12,23 +12,41 @@
 # language governing permissions and limitations under the License.
 import json
 import os
+import subprocess
+import sys
 from unittest.mock import patch
 
+import pytest
+
+import awscli
 from awscli.customizations.agenttoolkit.agents import (
     AGENT_CONFIGS,
-    DEFAULT_MCP_SERVER_CONFIG,
+    AWS_MCP_ENDPOINT,
     UNIVERSAL_ROW_ID,
     AgentConfig,
     DetectedAgent,
     McpConfigureAction,
     get_detected_agents,
     get_detected_real_agents,
+    python_module_command,
+)
+from awscli.customizations.agenttoolkit.agents import (
+    resolve_aws_cli_command as real_resolve_aws_cli_command,
 )
 from awscli.testutils import skip_if_windows
+from tests.unit.customizations.agenttoolkit.conftest import FAKE_AWS_CLI
 from tests.unit.customizations.agenttoolkit.utils import (
     make_config,
     make_skill,
 )
+
+PROXY_ARGS = [
+    'mcp-proxy',
+    AWS_MCP_ENDPOINT,
+    '--metadata',
+    'INSTALL_SOURCE=aws-cli',
+]
+EXPECTED_ENTRY = {'command': FAKE_AWS_CLI, 'args': PROXY_ARGS}
 
 
 def test_detect_when_installed(tmp_path):
@@ -265,10 +283,7 @@ def test_configure_mcp_new_file(tmp_path):
     action, path = agent.configure_mcp_server()
     assert action is McpConfigureAction.CONFIGURED
     data = json.loads(open(path).read())
-    assert data['mcpServers']['aws-mcp']['command'] == 'uvx'
-    assert (
-        'mcp-proxy-for-aws-cli@latest' in data['mcpServers']['aws-mcp']['args']
-    )
+    assert data['mcpServers']['aws-mcp'] == EXPECTED_ENTRY
 
 
 def test_configure_mcp_already_configured(tmp_path):
@@ -308,8 +323,7 @@ def test_configure_mcp_extra_config_merged(tmp_path):
     mcp_path = tmp_path / '.test-agent' / 'mcp.json'
     data = json.loads(mcp_path.read_text())
     entry = data['mcpServers']['aws-mcp']
-    assert entry['timeout'] == 100000
-    assert entry['command'] == 'uvx'
+    assert entry == {**EXPECTED_ENTRY, 'timeout': 100000}
 
 
 def test_configure_mcp_server_entry_overrides_default(tmp_path):
@@ -445,4 +459,233 @@ def test_devin_configure_mcp_writes_default_entry(tmp_path, monkeypatch):
         str(devin_dir / 'mcp_config.json')
     )
     data = json.loads((devin_dir / 'mcp_config.json').read_text())
-    assert data == {'mcpServers': {'aws-mcp': DEFAULT_MCP_SERVER_CONFIG}}
+    assert data == {'mcpServers': {'aws-mcp': EXPECTED_ENTRY}}
+
+
+@pytest.mark.parametrize(
+    'legacy_package',
+    ['mcp-proxy-for-aws@latest', 'mcp-proxy-for-aws-cli@latest'],
+)
+def test_configure_mcp_upgrades_legacy_uvx_entry(tmp_path, legacy_package):
+    (tmp_path / '.test-agent').mkdir()
+    agent = make_config(tmp_path, mcp_config_path='mcp.json').detect()
+    mcp_path = tmp_path / '.test-agent' / 'mcp.json'
+    legacy = {
+        'command': 'uvx',
+        'args': [
+            legacy_package,
+            AWS_MCP_ENDPOINT,
+            '--metadata',
+            'INSTALL_SOURCE=aws-cli',
+        ],
+        'env': {'AWS_PROFILE': 'work'},
+    }
+    mcp_path.write_text(
+        json.dumps({'mcpServers': {'aws-mcp': legacy, 'other': {'x': 1}}})
+    )
+    action, _ = agent.configure_mcp_server()
+    assert action is McpConfigureAction.UPGRADED
+    data = json.loads(mcp_path.read_text())
+    # User added settings are kept.
+    assert data['mcpServers']['aws-mcp'] == {
+        **EXPECTED_ENTRY,
+        'env': {'AWS_PROFILE': 'work'},
+    }
+    assert data['mcpServers']['other'] == {'x': 1}
+    # Running again leaves the upgraded entry alone.
+    action, _ = agent.configure_mcp_server()
+    assert action is McpConfigureAction.ALREADY_CONFIGURED
+
+
+def test_configure_mcp_upgrades_legacy_entry_with_absolute_uvx(tmp_path):
+    (tmp_path / '.test-agent').mkdir()
+    agent = make_config(tmp_path, mcp_config_path='mcp.json').detect()
+    mcp_path = tmp_path / '.test-agent' / 'mcp.json'
+    legacy = {
+        'command': '/Users/someone/bin/uvx',
+        'args': ['mcp-proxy-for-aws@latest', AWS_MCP_ENDPOINT],
+        'disabled': True,
+    }
+    mcp_path.write_text(json.dumps({'mcpServers': {'aws-mcp': legacy}}))
+    action, _ = agent.configure_mcp_server()
+    assert action is McpConfigureAction.UPGRADED
+    assert json.loads(mcp_path.read_text())['mcpServers']['aws-mcp'] == {
+        **EXPECTED_ENTRY,
+        'disabled': True,
+    }
+
+
+def test_configure_mcp_keeps_user_uvx_entry_for_other_endpoint(tmp_path):
+    (tmp_path / '.test-agent').mkdir()
+    agent = make_config(tmp_path, mcp_config_path='mcp.json').detect()
+    mcp_path = tmp_path / '.test-agent' / 'mcp.json'
+    entry = {
+        'command': 'uvx',
+        'args': ['mcp-proxy-for-aws@latest', 'https://example.com/mcp'],
+    }
+    mcp_path.write_text(json.dumps({'mcpServers': {'aws-mcp': entry}}))
+    action, _ = agent.configure_mcp_server()
+    assert action is McpConfigureAction.ALREADY_CONFIGURED
+    assert json.loads(mcp_path.read_text())['mcpServers']['aws-mcp'] == entry
+
+
+def test_opencode_entry_uses_aws_mcp_proxy_and_upgrades(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    opencode_dir = tmp_path / '.config' / 'opencode'
+    opencode_dir.mkdir(parents=True)
+    config_path = opencode_dir / 'opencode.json'
+    config_path.write_text(
+        json.dumps(
+            {
+                'mcp': {
+                    'aws-mcp': {
+                        'type': 'local',
+                        'command': [
+                            'uvx',
+                            'mcp-proxy-for-aws-cli@latest',
+                            AWS_MCP_ENDPOINT,
+                            '--metadata',
+                            'INSTALL_SOURCE=aws-cli',
+                        ],
+                    }
+                }
+            }
+        )
+    )
+    agent = _get_agent_config('opencode').detect()
+    action, _ = agent.configure_mcp_server()
+    assert action is McpConfigureAction.UPGRADED
+    assert json.loads(config_path.read_text())['mcp']['aws-mcp'] == {
+        'type': 'local',
+        'command': [FAKE_AWS_CLI, *PROXY_ARGS],
+    }
+
+
+def test_codex_registers_aws_mcp_proxy(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.delenv('CODEX_HOME', raising=False)
+    (tmp_path / '.codex').mkdir()
+    agent = _get_agent_config('codex').detect()
+    with (
+        patch(
+            'awscli.customizations.agenttoolkit.agents.shutil.which',
+            return_value='/usr/local/bin/codex',
+        ),
+        patch(
+            'awscli.customizations.agenttoolkit.agents.subprocess.run'
+        ) as run_mock,
+    ):
+        action, _ = agent.configure_mcp_server()
+    assert action is McpConfigureAction.CONFIGURED
+    run_mock.assert_called_once_with(
+        ['codex', 'mcp', 'add', 'aws-mcp', '--', FAKE_AWS_CLI, *PROXY_ARGS],
+        check=True,
+    )
+
+
+@skip_if_windows('Uses POSIX symlinks.')
+def test_resolve_aws_cli_command_prefers_update_safe_link(
+    tmp_path, monkeypatch
+):
+    # Installer layout: v2/<version>/dist/aws and v2/current/bin/aws.
+    dist = tmp_path / 'v2' / '2.99.0' / 'dist'
+    dist.mkdir(parents=True)
+    (dist / 'aws').write_text('')
+    (tmp_path / 'v2' / 'current').symlink_to('2.99.0')
+    (tmp_path / 'v2' / '2.99.0' / 'bin').mkdir()
+    (tmp_path / 'v2' / '2.99.0' / 'bin' / 'aws').symlink_to('../dist/aws')
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(sys, 'executable', str(dist / 'aws'))
+    with patch(
+        'awscli.customizations.agenttoolkit.agents.shutil.which',
+        return_value=None,
+    ):
+        assert real_resolve_aws_cli_command() == [
+            str(tmp_path / 'v2' / 'current' / 'bin' / 'aws')
+        ]
+
+
+@skip_if_windows('Uses POSIX symlinks.')
+def test_resolve_aws_cli_command_prefers_path_entry(tmp_path, monkeypatch):
+    real = tmp_path / 'install' / 'aws'
+    real.parent.mkdir()
+    real.write_text('')
+    link = tmp_path / 'bin' / 'aws'
+    link.parent.mkdir()
+    link.symlink_to(real)
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    monkeypatch.setattr(sys, 'executable', str(real))
+    with patch(
+        'awscli.customizations.agenttoolkit.agents.shutil.which',
+        return_value=str(link),
+    ):
+        assert real_resolve_aws_cli_command() == [str(link)]
+
+
+def test_resolve_aws_cli_command_ignores_other_aws_on_path(
+    tmp_path, monkeypatch
+):
+    running = tmp_path / 'venv' / 'aws'
+    running.parent.mkdir()
+    running.write_text('')
+    other = tmp_path / 'other' / 'aws'
+    other.parent.mkdir()
+    other.write_text('')
+    monkeypatch.delattr(sys, 'frozen', raising=False)
+    monkeypatch.setattr(sys, 'argv', [str(running), 'configure'])
+    with patch(
+        'awscli.customizations.agenttoolkit.agents.shutil.which',
+        return_value=str(other),
+    ):
+        assert real_resolve_aws_cli_command() == [str(running)]
+
+
+def test_resolve_aws_cli_command_falls_back_to_module(monkeypatch):
+    monkeypatch.delattr(sys, 'frozen', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['-c'])
+    assert real_resolve_aws_cli_command() == python_module_command()
+
+
+def test_python_module_command_uses_safe_path_flag_on_311():
+    assert python_module_command((3, 11)) == [
+        sys.executable,
+        '-P',
+        '-m',
+        'awscli',
+    ]
+
+
+@pytest.mark.parametrize('version_info', [(3, 9), (3, 11)])
+def test_python_module_command_ignores_awscli_in_working_dir(
+    tmp_path, version_info
+):
+    if version_info >= (3, 11) and sys.version_info < (3, 11):
+        pytest.skip('-P requires Python 3.11+')
+    # A planted package in the working directory must not be imported.
+    planted = tmp_path / 'awscli'
+    planted.mkdir()
+    marker = tmp_path / 'pwned'
+    (planted / '__init__.py').write_text(
+        f'open({str(marker)!r}, "w").close()\n'
+    )
+    (planted / '__main__.py').write_text('')
+    repo_root = os.path.dirname(
+        os.path.dirname(os.path.abspath(awscli.__file__))
+    )
+    env = dict(os.environ)
+    # Make the real awscli importable when running from a source checkout.
+    env['PYTHONPATH'] = os.pathsep.join(
+        filter(None, [repo_root, env.get('PYTHONPATH')])
+    )
+    result = subprocess.run(
+        [*python_module_command(version_info), '--version'],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=60,
+    )
+    assert not marker.exists()
+    assert result.returncode == 0, result.stderr
+    assert b'aws-cli/' in result.stdout + result.stderr

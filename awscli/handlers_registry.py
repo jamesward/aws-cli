@@ -702,6 +702,7 @@ PLUGIN_REGISTRY = {
         ('awscli.customizations.devcommands', 'register_dev_commands'),
         ('awscli.customizations.login', 'register_login_cmds'),
         ('awscli.customizations.update', 'register_update_command'),
+        ('awscli.customizations.mcpproxy', 'register_mcp_proxy_command'),
     ],
     'building-command-table.polly': [
         ('awscli.customizations.removals', 'register_removals')
@@ -951,6 +952,12 @@ MAIN_COMMAND_TABLE_OPS: list[
         'update',
         'awscli.customizations.update',
         'UpdateCommand',
+    ),
+    (
+        CommandTableOp.ADD,
+        'mcp-proxy',
+        'awscli.customizations.mcpproxy.command',
+        'McpProxyCommand',
     ),
     (
         CommandTableOp.RENAME,

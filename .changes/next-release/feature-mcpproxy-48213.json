@@ -1,0 +1,5 @@
+{
+  "type": "feature",
+  "category": "``mcp-proxy``",
+  "description": "Add the ``aws mcp-proxy`` command, which connects MCP clients over stdio to SigV4 protected MCP servers such as the AWS MCP Server, signing requests with the AWS CLI's credentials and configuration, with optional per-call profile switching."
+}

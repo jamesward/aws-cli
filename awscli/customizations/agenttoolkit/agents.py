@@ -17,7 +17,8 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Optional
+import sys
+from typing import Callable, Optional, Union
 
 SKILL_FILENAME = 'SKILL.md'
 SKILL_METADATA_FILENAME = '.aws-skill-metadata'
@@ -37,21 +38,122 @@ def collapse_home(path):
 class McpConfigureAction(enum.Enum):
     CONFIGURED = 'configured'
     ALREADY_CONFIGURED = 'already_configured'
+    UPGRADED = 'upgraded'
     SKIPPED = 'skipped'
 
 
+AWS_MCP_ENDPOINT = 'https://aws-mcp.us-east-1.api.aws/mcp'
+
 _AWS_MCP_PROXY_ARGS = [
-    'mcp-proxy-for-aws-cli@latest',
-    'https://aws-mcp.us-east-1.api.aws/mcp',
+    'mcp-proxy',
+    AWS_MCP_ENDPOINT,
     '--metadata',
     'INSTALL_SOURCE=aws-cli',
 ]
 
+# Packages earlier versions of this command configured agents to launch
+# through ``uvx``. Entries using them are upgraded to ``aws mcp-proxy``.
+_LEGACY_UVX_PACKAGES = (
+    'mcp-proxy-for-aws@latest',
+    'mcp-proxy-for-aws-cli@latest',
+)
 
-DEFAULT_MCP_SERVER_CONFIG = {
-    'command': 'uvx',
-    'args': _AWS_MCP_PROXY_ARGS,
-}
+
+def _same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+# Runs ``python -m awscli`` without the working directory on ``sys.path``,
+# for interpreters older than 3.11 that lack ``-P``.
+_SAFE_PATH_BOOTSTRAP = (
+    "import sys; sys.path[:] = [p for p in sys.path if p not in ('', '.')]; "
+    "import runpy; runpy.run_module('awscli', run_name='__main__', "
+    "alter_sys=True)"
+)
+
+
+def python_module_command(version_info=None):
+    """Return argv that runs this interpreter's awscli package.
+
+    Agents start MCP servers from the open project's directory, and both
+    ``-m`` and ``-c`` put the working directory first on ``sys.path``, so a
+    repository containing an ``awscli`` package (or a module shadowing the
+    standard library) would run in its place. Keep it off the path.
+    """
+    if (version_info or sys.version_info) >= (3, 11):
+        return [sys.executable, '-P', '-m', 'awscli']
+    return [sys.executable, '-c', _SAFE_PATH_BOOTSTRAP]
+
+
+def resolve_aws_cli_command():
+    """Return the argv prefix that launches this AWS CLI installation.
+
+    Agents launch MCP servers with their own, often minimal, ``PATH``, and
+    the ``aws`` found there may be a different (older) installation, so the
+    command points at the CLI that is running now. A path that survives
+    ``aws update`` is preferred when it leads to the same executable: the
+    ``aws`` on ``PATH``, or the installer's ``v2/current`` link.
+    """
+    if getattr(sys, 'frozen', False):
+        running = sys.executable
+    else:
+        script = os.path.abspath(sys.argv[0]) if sys.argv else ''
+        if not (
+            os.path.basename(script).lower().startswith('aws')
+            and os.path.isfile(script)
+        ):
+            return python_module_command()
+        running = script
+
+    candidates = [shutil.which('aws')]
+    real = os.path.realpath(running)
+    # Installer layout: <root>/v2/<version>/dist/aws, with
+    # <root>/v2/current -> <version> and current/bin/aws -> ../dist/aws.
+    dist_dir = os.path.dirname(real)
+    version_dir = os.path.dirname(dist_dir)
+    if os.path.basename(dist_dir) == 'dist':
+        candidates.append(
+            os.path.join(
+                os.path.dirname(version_dir),
+                'current',
+                'bin',
+                os.path.basename(real),
+            )
+        )
+    for candidate in candidates:
+        if candidate and _same_file(candidate, running):
+            return [os.path.abspath(candidate)]
+    return [running]
+
+
+def aws_mcp_proxy_command():
+    """Return the full argv agents should run for the AWS MCP server."""
+    return [*resolve_aws_cli_command(), *_AWS_MCP_PROXY_ARGS]
+
+
+def default_mcp_server_config(argv):
+    return {'command': argv[0], 'args': argv[1:]}
+
+
+def is_legacy_uvx_entry(entry):
+    """Whether ``entry`` is an AWS MCP entry this command used to write."""
+    if not isinstance(entry, dict):
+        return False
+    command = entry.get('command')
+    if isinstance(command, list):
+        argv = command
+    else:
+        argv = [command, *(entry.get('args') or [])]
+    return (
+        len(argv) >= 3
+        and isinstance(argv[0], str)
+        and os.path.basename(argv[0]).lower() in ('uvx', 'uvx.exe')
+        and argv[1] in _LEGACY_UVX_PACKAGES
+        and argv[2] == AWS_MCP_ENDPOINT
+    )
 
 
 @dataclasses.dataclass
@@ -107,16 +209,18 @@ class AgentConfig:
     Kiro requires ``timeout`` and ``transport``). Used only when
     ``mcp_server_entry`` is not set."""
 
-    mcp_server_entry: Optional[dict] = None
+    mcp_server_entry: Optional[Union[dict, Callable[[list], dict]]] = None
     """Complete MCP server entry, replacing the default schema. Use
     when an agent expects a different shape than ``{command, args}``
-    (e.g. OpenCode expects ``{type, command: [...]}``)."""
+    (e.g. OpenCode expects ``{type, command: [...]}``). May be a callable
+    that receives the MCP server argv and returns the entry."""
 
-    mcp_shell_command: Optional[list] = None
+    mcp_shell_command: Optional[Union[list, Callable[[list], list]]] = None
     """Argv for a CLI invocation that registers the AWS MCP server
     (e.g. ``codex mcp add ...``). Used for agents whose MCP config is
-    not JSON. The wizard skips MCP setup if the executable is not on
-    PATH."""
+    not JSON. May be a callable that receives the MCP server argv and
+    returns the registration argv. The wizard skips MCP setup if the
+    executable is not on PATH."""
 
     def __post_init__(self):
         if self.mcp_extra_config is None:
@@ -239,22 +343,39 @@ class DetectedAgent:
         existing_config = self._read_mcp_config(config_path)
         servers = existing_config.setdefault(self.config.mcp_servers_key, {})
 
-        if AWS_MCP_SERVER_KEY in servers:
-            return McpConfigureAction.ALREADY_CONFIGURED, config_path
+        action = McpConfigureAction.CONFIGURED
+        existing_entry = servers.get(AWS_MCP_SERVER_KEY)
+        if existing_entry is not None:
+            if not is_legacy_uvx_entry(existing_entry):
+                return McpConfigureAction.ALREADY_CONFIGURED, config_path
+            action = McpConfigureAction.UPGRADED
 
-        if self.config.mcp_server_entry is not None:
-            server_entry = self.config.mcp_server_entry
-        else:
-            server_entry = {
-                **DEFAULT_MCP_SERVER_CONFIG,
-                **self.config.mcp_extra_config,
-            }
+        server_entry = self._server_entry(aws_mcp_proxy_command())
+        if action is McpConfigureAction.UPGRADED:
+            # Keep settings the user added (e.g. env, timeout, disabled).
+            server_entry = {**existing_entry, **server_entry}
+            if 'args' in existing_entry and 'args' not in server_entry:
+                del server_entry['args']
         servers[AWS_MCP_SERVER_KEY] = server_entry
         self._write_mcp_config(config_path, existing_config)
-        return McpConfigureAction.CONFIGURED, config_path
+        return action, config_path
+
+    def _server_entry(self, argv):
+        entry = self.config.mcp_server_entry
+        if callable(entry):
+            return entry(argv)
+        if entry is not None:
+            return entry
+        return {
+            **default_mcp_server_config(argv),
+            **self.config.mcp_extra_config,
+        }
 
     def _configure_via_shell(self):
-        argv = list(self.config.mcp_shell_command)
+        command = self.config.mcp_shell_command
+        if callable(command):
+            command = command(aws_mcp_proxy_command())
+        argv = list(command)
         executable = argv[0]
         if shutil.which(executable) is None:
             return McpConfigureAction.SKIPPED, executable
@@ -319,14 +440,13 @@ AGENT_CONFIGS = [
         detection_path='~/.codex/',
         skills_path_override='~/.agents/skills/',
         detection_path_env_override='CODEX_HOME',
-        mcp_shell_command=[
+        mcp_shell_command=lambda argv: [
             'codex',
             'mcp',
             'add',
             AWS_MCP_SERVER_KEY,
             '--',
-            'uvx',
-            *_AWS_MCP_PROXY_ARGS,
+            *argv,
         ],
     ),
     # https://docs.cursor.com/context/model-context-protocol
@@ -388,10 +508,7 @@ AGENT_CONFIGS = [
         skills_path_override='~/.agents/skills/',
         mcp_config_path='opencode.json',
         mcp_servers_key='mcp',
-        mcp_server_entry={
-            'type': 'local',
-            'command': ['uvx', *_AWS_MCP_PROXY_ARGS],
-        },
+        mcp_server_entry=lambda argv: {'type': 'local', 'command': argv},
     ),
     # https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/settings.md
     # Pi does not document MCP support — install skills only.
